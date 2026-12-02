@@ -179,6 +179,9 @@ button:focus-visible, select:focus-visible { outline: 1px solid var(--accent); }
 .md-table th, .md-table td { border: 1px solid var(--border); padding: 4px 12px; }
 .md-table th { background: var(--bg3); color: var(--accent); font-weight: 600; }
 .md-table img { max-width: 240px; vertical-align: middle; }
+.md-table td, .md-table th { cursor: text; }
+.md-cell-input { font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--accent); outline: none; padding: 0 4px; min-width: 60px; }
+.cm-line.md-line-table { font-family: var(--font-code); font-size: 14px; white-space: pre; }
 .md-table a, .md-html a { color: var(--accent2); }
 .md-math-src { font-family: var(--font-code); font-size: .9em; color: var(--accent2); }
 .md-math { color: var(--fg); }

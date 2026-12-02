@@ -7,6 +7,7 @@ import type { SyntaxNode } from "@lezer/common";
 import type { InlineContext, MarkdownConfig } from "@lezer/markdown";
 import katex from "katex";
 import DOMPurify from "dompurify";
+import { cellSource, cellSpans, splitRow } from "./table";
 
 const mathTag = Tag.define(), footnoteTag = Tag.define();
 
@@ -233,11 +234,43 @@ export function inline(s: string, ctx: Ctx): string {
   return out + esc(s.slice(last));
 }
 
-export function splitRow(line: string): string[] {
-  let s = line.trim();
-  if (s.startsWith("|")) s = s.slice(1);
-  if (s.endsWith("|") && !s.endsWith("\\|")) s = s.slice(0, -1);
-  return s.split(/(?<!\\)\|/).map(c => c.trim().replace(/\\\|/g, "|"));
+/** Edit one cell of a rendered table in place: Enter/blur saves, Esc cancels, Tab/Shift+Tab move. */
+function editCell(view: EditorView, wrap: HTMLElement, cell: HTMLTableCellElement) {
+  const domRows = [...wrap.querySelectorAll("tr")];
+  const domRow = domRows.indexOf(cell.parentElement as HTMLTableRowElement), col = cell.cellIndex;
+  const start = view.posAtDOM(wrap);
+  const locate = () => {
+    const l = view.state.doc.line(view.state.doc.lineAt(start).number + (domRow === 0 ? 0 : domRow + 1)); // +1 skips the |---| row
+    const [a, b] = cellSpans(l.text)[col];
+    return { from: l.from + a, to: l.from + b };
+  };
+  const old = cell.innerHTML, { from, to } = locate();
+  const input = Object.assign(document.createElement("input"), { className: "md-cell-input", value: view.state.sliceDoc(from, to) });
+  input.style.width = `${Math.max(cell.clientWidth - 24, 60)}px`;
+  cell.replaceChildren(input);
+  input.focus();
+  let done = false;
+  const finish = (save: boolean, move = 0) => {
+    if (done) return;
+    done = true;
+    const { from, to } = locate(), text = cellSource(input.value);
+    if (save && text !== view.state.sliceDoc(from, to)) view.dispatch({ changes: { from, to, insert: text } });
+    else cell.innerHTML = old;
+    if (!move) return;
+    // the widget is rebuilt after an edit: find it again by position
+    const w = [...view.contentDOM.querySelectorAll<HTMLElement>(".md-table")].find(x => view.posAtDOM(x) === start);
+    const cells = w ? [...w.querySelectorAll<HTMLTableCellElement>("th, td")] : [];
+    const i = cells.findIndex(c => (c.parentElement as HTMLTableRowElement).rowIndex === domRow && c.cellIndex === col) + move;
+    if (cells[i]) editCell(view, w!, cells[i]); else view.focus();
+  };
+  input.addEventListener("blur", () => finish(true));
+  input.addEventListener("keydown", e => {
+    if (e.key === "Enter" || e.key === "Escape") { finish(e.key === "Enter"); view.focus(); }
+    else if (e.key === "Tab") finish(true, e.shiftKey ? -1 : 1);
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
+  });
 }
 
 class TableWidget extends WidgetType {
@@ -251,7 +284,18 @@ class TableWidget extends WidgetType {
     wrap.className = "md-table";
     wrap.innerHTML = `<table><thead><tr>${splitRow(head).map((c, i) => cell("th", c, i)).join("")}</tr></thead><tbody>${body.map(r => `<tr>${splitRow(r).map((c, i) => cell("td", c, i)).join("")}</tr>`).join("")}</tbody></table>`;
     wrap.querySelectorAll("img").forEach(img => { img.onload = () => view.requestMeasure(); });
-    clickToEdit(wrap, view, this.ctx);
+    // A click on a cell edits that cell and keeps the table rendered; a click beside the table shows the raw source.
+    wrap.addEventListener("click", e => e.preventDefault());
+    wrap.addEventListener("mousedown", e => {
+      const target = e.target as HTMLElement;
+      if (target.closest(".md-cell-input")) return;
+      e.preventDefault();
+      const href = target.closest("a")?.getAttribute("href");
+      if (href && (e.ctrlKey || e.metaKey)) { this.ctx.openLink(href); return; }
+      const cell = target.closest<HTMLTableCellElement>("th, td");
+      if (cell && !view.state.readOnly) editCell(view, wrap, cell);
+      else { view.dispatch({ selection: { anchor: view.posAtDOM(wrap) } }); view.focus(); }
+    });
     return wrap;
   }
 }
@@ -307,7 +351,9 @@ function buildInline(view: EditorView, ctx: Ctx): DecorationSet {
         if (heading) out.push(Decoration.line({ class: `md-line-h${heading[2]}` }).range(state.doc.lineAt(n.from).from));
 
         switch (name) {
-          case "Table":
+          case "Table": // rendered by blockField; when shown raw, keep its columns lined up
+            lineDecos(state, n, from, to, () => "md-line-table", out);
+            return false;
           case "HTMLBlock":
             return false; // rendered by blockField
           case "FencedCode":

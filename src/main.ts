@@ -4,7 +4,7 @@ import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirro
 import { searchKeymap, highlightSelectionMatches } from "@codemirror/search";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { languages } from "@codemirror/language-data";
-import { syntaxHighlighting, indentOnInput, bracketMatching, ensureSyntaxTree, syntaxTree } from "@codemirror/language";
+import { syntaxHighlighting, indentOnInput, bracketMatching, ensureSyntaxTree, syntaxTree, foldGutter, indentUnit, LanguageDescription } from "@codemirror/language";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -107,14 +107,38 @@ const editorTheme = EditorView.theme({
 
 const ctxOf = (t: Tab): Ctx => ({ baseDir: () => dirOf(t.path), toSrc: convertFileSrc, openLink: href => openLink(t, href) });
 
+const langOf = (t: Tab) => (t.path && !isMd(t) ? LanguageDescription.matchFilename(languages, baseName(t.path)) : null);
+
 function modeExt(t: Tab) {
-  return isMd(t)
-    ? [
-        markdown({ base: markdownLanguage, codeLanguages: languages, extensions: mdExtensions }),
-        syntaxHighlighting(mdHighlight),
-        livePreview(ctxOf(t)),
-      ]
-    : [lineNumbers(), highlightActiveLine()];
+  if (isMd(t)) return [
+    markdown({ base: markdownLanguage, codeLanguages: languages, extensions: mdExtensions }),
+    syntaxHighlighting(mdHighlight),
+    livePreview(ctxOf(t)),
+  ];
+  const lang = langOf(t);
+  if (lang && !lang.support) lang.load().then(() => reconfigure(t), e => console.error("grammar load failed", e)); // grammars are separate chunks, loaded on first use
+  return [
+    lineNumbers(), highlightActiveLine(), foldGutter(), syntaxHighlighting(mdHighlight), lang?.support ?? [],
+    lang?.name === "Python" ? indentUnit.of("    ") : [], // PEP 8; other languages keep the 2-space default
+    keymap.of([{ key: "Shift-Alt-f", run: formatJson }]),
+  ];
+}
+
+function reconfigure(t: Tab) {
+  const effects = mode.reconfigure(modeExt(t));
+  const p = paneOf(t);
+  if (p) { p.view.dispatch({ effects }); p.el.classList.toggle("plain", !isMd(t)); } else t.state = t.state.update({ effects }).state;
+  if (t === active) renderStatus();
+}
+
+/** Shift+Alt+F in a .json file: re-indent it with 2 spaces. */
+function formatJson(v: EditorView) {
+  if (langOf(active)?.name !== "JSON" || v.state.readOnly) return false;
+  try {
+    const text = JSON.stringify(JSON.parse(v.state.doc.toString()), null, 2);
+    v.dispatch({ changes: { from: 0, to: v.state.doc.length, insert: text } });
+  } catch (e) { dialog("Invalid JSON", errText(e), ["OK"]); }
+  return true;
 }
 
 const onUpdate = EditorView.updateListener.of(u => {
@@ -258,7 +282,7 @@ function activate(t: Tab, p = paneOf(t) ?? paneOf(active) ?? panes[0]) {
   renderStatus();
   renderBanner();
   renderSide();
-  view.focus();
+  if (!p.el.contains(document.activeElement)) view.focus(); // don't steal focus from a table cell being edited
   persistSoon();
 }
 
@@ -319,17 +343,13 @@ async function saveTab(t: Tab, as = false): Promise<boolean> {
   } finally {
     busy--;
   }
-  const wasMd = isMd(t);
+  const oldPath = t.path;
   t.path = path;
   t.saved = text;
   t.forceDirty = false;
   t.conflict = null;
   t.dirty = computeDirty(t);
-  if (wasMd !== isMd(t)) {
-    t.state = t.state.update({ effects: mode.reconfigure(modeExt(t)) }).state;
-    const p = paneOf(t);
-    if (p) setView(p);
-  }
+  if (oldPath !== path) reconfigure(t); // the extension decides markdown vs. code highlighting
   addRecent(path);
   renderTabs(); renderStatus(); renderBanner(); renderSide(true); persistSoon();
   return true;
@@ -514,7 +534,7 @@ function renderStatus() {
   const line = t.state.doc.lineAt(head);
   $("st-pos").textContent = `LN ${line.number}  COL ${head - line.from + 1}`;
   const eol = { "\n": "LF", "\r\n": "CRLF", "\r": "CR" }[t.eol];
-  $("st-fmt").textContent = `${isMd(t) ? "MD" : "TXT"} · ${t.enc}${t.bom ? " BOM" : ""} · ${eol}${t.state.field(eolField).size ? " MIXED" : ""}`;
+  $("st-fmt").textContent = `${isMd(t) ? "MD" : langOf(t)?.name.toUpperCase() ?? "TXT"} ·${t.enc}${t.bom ? " BOM" : ""} · ${eol}${t.state.field(eolField).size ? " MIXED" : ""}`;
 }
 
 function renderBanner() {
@@ -713,6 +733,8 @@ async function about() {
       <tr><td>Ctrl+Tab / Ctrl+Shift+Tab</td><td>Next / previous tab</td></tr>
       <tr><td>Ctrl+F</td><td>Find &amp; replace</td></tr>
       <tr><td>Ctrl+Click</td><td>Open link or [[wikilink]]; jump between a footnote and its text</td></tr>
+      <tr><td>Click a table cell</td><td>Edit it in place (Enter saves, Esc cancels, Tab next cell); click beside the table for its source</td></tr>
+      <tr><td>Shift+Alt+F</td><td>Format a JSON file</td></tr>
       <tr><td>Drag a tab</td><td>Reorder tabs; drop it on the left/right half of the editor to view two side by side</td></tr>
       <tr><td>Drag the page edge line</td><td>Page width (double-click resets)</td></tr>
       <tr><td>Click the encoding</td><td>Reopen or save with another encoding</td></tr>
@@ -726,7 +748,11 @@ document.addEventListener("keydown", e => {
   const mod = e.ctrlKey || e.metaKey;
   if (!mod) return;
   const k = e.key.toLowerCase();
-  const run = (fn: () => unknown) => { e.preventDefault(); e.stopPropagation(); fn(); };
+  const run = (fn: () => unknown) => {
+    e.preventDefault(); e.stopPropagation();
+    (document.activeElement?.closest(".md-cell-input") as HTMLElement | null)?.blur(); // commit a table cell before Ctrl+S etc.
+    fn();
+  };
   if (k === "s") run(() => saveTab(active, e.shiftKey));
   else if (k === "o") run(openDialog);
   else if (k === "n") run(() => addTab(newTab(null, null)));
