@@ -102,6 +102,9 @@ button:focus-visible, select:focus-visible { outline: 1px solid var(--accent); }
 .side .outline .node { color: var(--fg); }
 .side .outline .h2 { padding-left: 22px; } .side .outline .h3 { padding-left: 34px; }
 .side .outline .h4, .side .outline .h5, .side .outline .h6 { padding-left: 46px; color: var(--muted); }
+.side .file .x { float: right; padding: 0 5px; border: none; background: none; clip-path: none; color: var(--muted); visibility: hidden; }
+.side .file:hover .x, .side .file .x:focus-visible { visibility: visible; }
+.side .file .x:hover { color: var(--warn); }
 .side .tree, .side .outline { color: var(--muted); padding: 0 10px 8px; }
 #recent { max-width: 96px; }
 .panes { flex: 1; min-width: 0; min-height: 0; display: flex; position: relative; }
@@ -141,6 +144,9 @@ button:focus-visible, select:focus-visible { outline: 1px solid var(--accent); }
 .box h3 { margin: 16px 0 6px; color: var(--accent2); font-size: 12px; letter-spacing: .12em; text-transform: uppercase; }
 .box .body { white-space: pre-wrap; line-height: 1.5; }
 .box .body p { margin: 0 0 8px; }
+.box label { display: block; margin-bottom: 8px; color: var(--muted); }
+.box input { display: block; width: 100%; margin-top: 4px; padding: 5px 8px; font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--border); }
+.box input:focus { outline: none; border-color: var(--accent); }
 .box .actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 18px; }
 .box button.primary { border-color: var(--accent); color: var(--accent); }
 .kv { border-collapse: collapse; white-space: normal; }

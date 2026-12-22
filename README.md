@@ -15,6 +15,11 @@ A fast, lightweight standalone Markdown editor (Tauri 2 + Rust + CodeMirror 6).
 - Recent files list; window size and position are remembered.
 - Non-UTF-8 files: pick the encoding (Windows-1252, UTF-16, …) when opening, or click the encoding in the status bar to reopen/save with another one. Mixed line endings are preserved.
 - Export to HTML, or to PDF through the print dialog.
+- **Cloud notes** (optional): `+☁` (Ctrl+Shift+N) creates a note that lives on your own
+  [NexusServer](https://github.com/canada87/NexusServer) and shows up on every device connected to it. Unlike files, cloud
+  notes save by themselves, a few seconds after you type; offline edits are kept and sent later, and if two devices changed
+  the same note you choose which version to keep. Everything else stays local. Set it up in ⚙ → *Cloud server…*;
+  the notes are listed in the sidebar.
 - Themes: Dystopia, Phosphor, Synthwave.
 
 ## Develop
@@ -26,7 +31,7 @@ npm install
 npm run tauri dev
 ```
 
-Tests: `npm test` (line endings) and `cd src-tauri; cargo test` (Rust).
+Tests: `npm test` (text helpers) and `cd src-tauri; cargo test` (Rust).
 
 ## Release a new version
 

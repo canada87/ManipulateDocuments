@@ -1,12 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use encoding_rs::{Encoding, UTF_16BE, UTF_16LE, UTF_8};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    time::UNIX_EPOCH,
+    sync::Mutex,
+    time::{Duration, UNIX_EPOCH},
 };
 use tauri::{Emitter, Manager};
 
@@ -77,6 +78,70 @@ fn write_atomic(p: &Path, data: &[u8]) -> std::io::Result<()> {
     })
 }
 
+// ---------- cloud notes: paths like "cloud:/Name.md" live on a NexusServer ----------
+const CLOUD: &str = "cloud:/";
+const VERSION: &str = "x-version";
+
+/// A note's version is the mtime of its file on the server.
+#[derive(Serialize, Deserialize)]
+struct Note {
+    name: String,
+    mtime: u64,
+}
+
+/// Server URL and token, set by the frontend.
+static SERVER: Mutex<Option<(String, String)>> = Mutex::new(None);
+
+/// Call `/notes[/name]`; `base` is the version a PUT replaces (None: it creates the note).
+fn cloud(method: &str, name: Option<&str>, base: Option<u64>, body: &[u8]) -> Result<ureq::http::Response<ureq::Body>, String> {
+    let (url, token) = SERVER.lock().unwrap().clone().ok_or("No cloud server configured")?;
+    let mut url = format!("{}/notes", url.trim_end_matches('/'));
+    if let Some(name) = name {
+        url.push('/');
+        for b in name.bytes() {
+            if b.is_ascii_alphanumeric() { url.push(b as char) } else { url.push_str(&format!("%{b:02X}")) }
+        }
+    }
+    let mut req = ureq::http::Request::builder().method(method).uri(url).header("authorization", format!("Bearer {token}"));
+    if let Some(v) = base {
+        req = req.header(VERSION, v.to_string());
+    }
+    let req = req.body(body).map_err(|e| e.to_string())?;
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(10)))
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let mut res = agent.run(req).map_err(|e| format!("Cloud server unreachable: {e}"))?;
+    if res.status().is_success() {
+        return Ok(res);
+    }
+    let text = res.body_mut().read_to_string().unwrap_or_default();
+    // "conflict" is matched by the frontend
+    Err(if res.status() == 409 { "conflict".into() } else { format!("Cloud server: {} {text}", res.status()) })
+}
+
+fn version_of(res: &ureq::http::Response<ureq::Body>) -> Result<u64, String> {
+    res.headers().get(VERSION).and_then(|v| v.to_str().ok()?.parse().ok()).ok_or_else(|| "The cloud server is not a NexusServer".into())
+}
+
+/// `None` turns the cloud off.
+#[tauri::command]
+fn cloud_server(server: Option<(String, String)>) {
+    *SERVER.lock().unwrap() = server;
+}
+
+#[tauri::command(async)]
+fn cloud_list() -> Result<Vec<Note>, String> {
+    cloud("GET", None, None, b"")?.body_mut().read_json().map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+fn cloud_delete(path: String) -> Result<(), String> {
+    let name = path.strip_prefix(CLOUD).ok_or("Not a cloud note")?;
+    cloud("DELETE", Some(name), None, b"").map(|_| ())
+}
+
 /// Existing files among CLI args (first arg is the exe), resolved against `cwd`.
 fn file_args(args: impl IntoIterator<Item = String>, cwd: &Path) -> Vec<String> {
     args.into_iter()
@@ -88,24 +153,38 @@ fn file_args(args: impl IntoIterator<Item = String>, cwd: &Path) -> Vec<String> 
         .collect()
 }
 
-#[tauri::command]
+// (async): off the main thread, so a slow cloud server can't freeze the window.
+#[tauri::command(async)]
 fn read_file(path: String, encoding: Option<String>) -> Result<FileData, String> {
-    let bytes = fs::read(&path).map_err(|e| e.to_string())?;
+    let (bytes, mtime) = if let Some(name) = path.strip_prefix(CLOUD) {
+        let mut res = cloud("GET", Some(name), None, b"")?;
+        let v = version_of(&res)?;
+        (res.body_mut().read_to_vec().map_err(|e| e.to_string())?, Some(v))
+    } else {
+        (fs::read(&path).map_err(|e| e.to_string())?, mtime_of(Path::new(&path)))
+    };
     let (text, enc, lossy) = decode(&bytes, encoding.as_deref())?;
-    Ok(FileData { text, mtime: mtime_of(Path::new(&path)), lossy, encoding: enc.name() })
+    Ok(FileData { text, mtime, lossy, encoding: enc.name() })
 }
 
-#[tauri::command]
-fn write_file(path: String, text: String, encoding: Option<String>) -> Result<Option<u64>, String> {
-    let p = PathBuf::from(path);
+/// `base`: the version a cloud note was edited from; a newer one on the server is a "conflict" error.
+#[tauri::command(async)]
+fn write_file(path: String, text: String, encoding: Option<String>, base: Option<u64>) -> Result<Option<u64>, String> {
     let bytes = encode(&text, encoding.as_deref().unwrap_or("UTF-8"))?;
+    if let Some(name) = path.strip_prefix(CLOUD) {
+        return version_of(&cloud("PUT", Some(name), base, &bytes)?).map(Some);
+    }
+    let p = PathBuf::from(path);
     write_atomic(&p, &bytes).map_err(|e| e.to_string())?;
     Ok(mtime_of(&p))
 }
 
 /// Folder listing for the sidebar: sub-folders first, then files, by name; hidden entries skipped.
-#[tauri::command]
+#[tauri::command(async)]
 fn list_dir(path: String) -> Result<Vec<Entry>, String> {
+    if path == CLOUD.trim_end_matches('/') {
+        return Ok(cloud_list()?.into_iter().map(|n| Entry { name: n.name, dir: false }).collect());
+    }
     let mut out: Vec<Entry> = fs::read_dir(&path)
         .map_err(|e| e.to_string())?
         .filter_map(Result::ok)
@@ -169,7 +248,10 @@ fn main() {
             list_dir,
             launch_files,
             load_session,
-            save_session
+            save_session,
+            cloud_server,
+            cloud_list,
+            cloud_delete
         ])
         .run(tauri::generate_context!())
         .expect("error while running NexusMD");

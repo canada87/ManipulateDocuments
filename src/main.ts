@@ -1,4 +1,4 @@
-import { Compartment, EditorState, MapMode, RangeSet, RangeValue, StateField } from "@codemirror/state";
+import { Compartment, EditorState, MapMode, RangeSet, RangeValue, StateField, Transaction } from "@codemirror/state";
 import { EditorView, keymap, drawSelection, highlightActiveLine, lineNumbers, highlightSpecialChars, rectangularSelection } from "@codemirror/view";
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
 import { searchKeymap, highlightSelectionMatches } from "@codemirror/search";
@@ -15,6 +15,7 @@ import { openUrl, openPath } from "@tauri-apps/plugin-opener";
 import { livePreview, mdHighlight, mdExtensions, resolveSrc, type Ctx } from "./livepreview";
 import { decodeRaw, encodeEol, type Eol } from "./eol";
 import { toHtml, printHtml } from "./export";
+import { changedRange } from "./cloud";
 
 const APP = "NexusMD";
 const REPO = "https://github.com/canada87/ManipulateDocuments";
@@ -39,8 +40,9 @@ interface Tab {
 }
 
 interface FileData { text: string; mtime: number | null; lossy: boolean; encoding: string }
-interface SessionTab { path: string | null; untitled: number; text?: string; mtime: number | null; eol: Eol; bom: boolean; enc?: string }
-interface Session { theme: string; active: number; nextUntitled: number; tabs: SessionTab[]; recent?: string[]; side?: boolean; page?: number }
+interface SessionTab { path: string | null; untitled: number; text?: string; mtime: number | null; eol: Eol; bom: boolean; enc?: string; dirty?: boolean; ro?: boolean }
+interface Session { theme: string; active: number; nextUntitled: number; tabs: SessionTab[]; recent?: string[]; side?: boolean; page?: number; cloud?: Server | null }
+type Server = [url: string, token: string]
 /** One editor area; with a split there are two side by side. A tab is shown in at most one pane. */
 interface Pane { el: HTMLElement; view: EditorView; tab: Tab }
 
@@ -53,6 +55,8 @@ let busy = 0; // >0 while we write files, so the disk watcher ignores our own mt
 let version = "";
 let recent: string[] = [];
 let pageWidth = 880;
+let server: Server | null = null; // NexusServer holding the cloud notes
+let cloudError = ""; // why the last sync failed
 const panes: Pane[] = [];
 let view: EditorView; // the focused pane's view
 const mode = new Compartment();
@@ -66,6 +70,12 @@ const join = (dir: string, name: string) => `${dir}${dir.includes("\\") ? "\\" :
 // shortcut: case-insensitive path compare (right on Windows/macOS, rare false match on Linux).
 const samePath = (a: string, b: string) => a.replace(/\\/g, "/").toLowerCase() === b.replace(/\\/g, "/").toLowerCase();
 const docText = (t: Tab) => t.state.doc.toString();
+/** Cloud notes have paths like "cloud:/Name.md"; the Rust side reads and writes them on the server. */
+const CLOUD = "cloud:";
+const isCloudPath = (p: string | null) => !!p?.startsWith(`${CLOUD}/`);
+const isCloud = (t: Tab) => isCloudPath(t.path);
+/** Starting point for the system's file dialogs, which know nothing of cloud paths. */
+const diskName = (t: Tab) => (t.path && !isCloud(t) ? t.path : title(t));
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 function computeDirty(t: Tab) {
@@ -317,18 +327,19 @@ async function openFiles(paths: string[]) {
 async function openDialog() {
   const sel = await open({
     multiple: true,
-    defaultPath: dirOf(active?.path ?? null) ?? undefined,
+    defaultPath: (!isCloud(active) && dirOf(active.path)) || undefined,
     filters: [{ name: "Markdown", extensions: ["md", "markdown", "mdown", "mkd"] }, { name: "All files", extensions: ["*"] }],
   });
   if (sel) await openFiles(Array.isArray(sel) ? sel : [sel]);
 }
 
-async function saveTab(t: Tab, as = false): Promise<boolean> {
+/** `quiet`: a background save of a cloud note; errors are thrown instead of shown. */
+async function saveTab(t: Tab, as = false, quiet = false): Promise<boolean> {
   if (t.readOnly) { await dialog("Read-only", "This file is not UTF-8 and was opened read-only.", ["OK"]); return false; }
   let path = t.path;
   if (!path || as) {
     path = await save({
-      defaultPath: t.path ?? `${title(t)}.md`,
+      defaultPath: t.path ? diskName(t) : `${title(t)}.md`,
       filters: [{ name: "Markdown", extensions: ["md"] }, { name: "All files", extensions: ["*"] }],
     });
     if (!path) return false;
@@ -336,8 +347,10 @@ async function saveTab(t: Tab, as = false): Promise<boolean> {
   const text = docText(t);
   busy++;
   try {
-    t.mtime = await invoke<number | null>("write_file", { path, text: serialize(t), encoding: t.enc });
+    t.mtime = await invoke<number | null>("write_file", { path, text: serialize(t), encoding: t.enc, base: t.mtime });
   } catch (e) {
+    if (e === "conflict") return false; // the next syncCloud() compares the two versions and shows the banner
+    if (quiet) throw e;
     await dialog("Save failed", `${path}\n\n${errText(e)}`, ["OK"]);
     return false;
   } finally {
@@ -350,12 +363,13 @@ async function saveTab(t: Tab, as = false): Promise<boolean> {
   t.conflict = null;
   t.dirty = computeDirty(t);
   if (oldPath !== path) reconfigure(t); // the extension decides markdown vs. code highlighting
-  addRecent(path);
-  renderTabs(); renderStatus(); renderBanner(); renderSide(true); persistSoon();
+  if (!quiet) { addRecent(path); renderSide(true); }
+  renderTabs(); renderStatus(); renderBanner(); persistSoon();
   return true;
 }
 
 async function closeTab(t: Tab) {
+  if (t.dirty && isCloud(t) && !t.conflict && !t.readOnly) await saveTab(t, false, true).catch(() => {});
   if (t.dirty) {
     const r = await dialog("Unsaved changes", `Save changes to ${title(t)} before closing?`, ["Save", "Don't save", "Cancel"]);
     if (r === "Cancel" || r === null) return;
@@ -384,7 +398,7 @@ function openLink(t: Tab, href: string) {
 // ---------- disk watcher ----------
 async function checkDisk() {
   if (busy) return;
-  const watched = tabs.filter(t => t.path && !t.conflict);
+  const watched = tabs.filter(t => t.path && !isCloud(t) && !t.conflict);
   if (!watched.length) return;
   let ms: (number | null)[];
   try { ms = await invoke("mtimes", { paths: watched.map(t => t.path) }); } catch { return; }
@@ -411,6 +425,113 @@ async function resolveConflict(t: Tab, action: "reload" | "ignore" | "keep" | "c
   renderTabs(); renderStatus(); renderBanner(); persistSoon();
 }
 
+// ---------- cloud notes ----------
+/** Send local edits of the open cloud notes and take in those made on other devices. */
+let syncing = false;
+async function syncCloud() {
+  if (syncing || busy || !server) return;
+  const open = tabs.filter(t => isCloud(t) && !t.conflict).map(t => ({ t, base: t.mtime }));
+  if (!open.length) return;
+  syncing = true;
+  const errorBefore = cloudError;
+  let changed = false;
+  try {
+    const notes = await invoke<{ name: string; mtime: number }[]>("cloud_list");
+    const versions = new Map(notes.map(n => [`${CLOUD}/${n.name}`, n.mtime]));
+    for (const { t, base } of open) {
+      // Saved or closed by the user while we were waiting: leave it to the next round.
+      const moved = () => busy > 0 || t.mtime !== base || !tabs.includes(t);
+      if (moved()) continue;
+      const v = versions.get(t.path!) ?? null;
+      if (v === null && base !== null) { t.conflict = "deleted"; changed = true; continue; }
+      if (v !== base) {
+        const data = await invoke<FileData>("read_file", { path: t.path, encoding: t.enc });
+        if (moved()) continue;
+        const { text } = decodeRaw(data.text);
+        if (t.dirty && text !== docText(t)) t.conflict = "changed";
+        else takeRemote(t, text, data);
+        changed = true;
+      } else if (t.dirty && !t.readOnly) await saveTab(t, false, true);
+    }
+    cloudError = "";
+  } catch (e) { cloudError = errText(e); } finally { syncing = false; }
+  if (changed) { renderTabs(); renderBanner(); persistSoon(); }
+  if (changed || cloudError !== errorBefore) renderStatus();
+}
+
+/** Bring an open note to the server's text by changing only what differs, so cursor, scroll and undo survive. */
+function takeRemote(t: Tab, text: string, data: FileData) {
+  Object.assign(t, { saved: text, mtime: data.mtime, forceDirty: false, readOnly: data.lossy });
+  const old = docText(t);
+  if (text !== old) {
+    const tr = {
+      changes: changedRange(old, text),
+      annotations: Transaction.addToHistory.of(false), // Ctrl+Z undoes only what was typed here
+    };
+    const p = paneOf(t);
+    if (p) p.view.dispatch(tr); else t.state = t.state.update(tr).state;
+  }
+  t.dirty = computeDirty(t);
+}
+
+async function newCloudNote() {
+  if (!server && !(await cloudSettings())) return;
+  const body = `<label>Name <input maxlength="180"></label>`;
+  if ((await dialog("New cloud note", body, ["Create", "Cancel"], true)) !== "Create") return;
+  let name = $("modal-box").querySelector("input")!.value.trim();
+  if (!name) return;
+  if (!MD_EXT.test(name)) name += ".md";
+  const path = `${CLOUD}/${name}`;
+  try {
+    const mtime = await invoke<number>("write_file", { path, text: "" });
+    addTab(newTab(path, { text: "", mtime, lossy: false, encoding: "UTF-8" }));
+    addRecent(path);
+    renderSide(true);
+  } catch (e) {
+    await dialog("Cannot create the note", e === "conflict" ? `A cloud note named ${name} already exists.` : errText(e), ["OK"]);
+  }
+}
+
+async function deleteCloudNote(path: string) {
+  const r = await dialog("Delete cloud note", `Delete ${baseName(path)} from the server, for every device? This can't be undone.`, ["Cancel", "Delete"]);
+  if (r !== "Delete") return;
+  try { await invoke("cloud_delete", { path }); } catch (e) { await dialog("Delete failed", errText(e), ["OK"]); return; }
+  recent = recent.filter(r => r !== path);
+  renderRecent();
+  const t = tabs.find(t => t.path === path);
+  if (t) { t.dirty = false; await closeTab(t); }
+  renderSide(true);
+}
+
+/** Ask for server and token; true when they work. */
+async function cloudSettings(): Promise<boolean> {
+  const body = `<label>Address <input id="cl-url" placeholder="http://192.168.1.10:8083"></label><label>Token <input id="cl-token" type="password"></label>`;
+  const answer = dialog("Cloud server", body, ["Connect", "Disconnect", "Cancel"], true);
+  const url = $<HTMLInputElement>("cl-url"), token = $<HTMLInputElement>("cl-token");
+  [url.value, token.value] = server ?? ["", ""];
+  const r = await answer;
+  if (r !== "Connect" && r !== "Disconnect") return false;
+  const old = server;
+  let next: Server | null = null;
+  if (r === "Connect") {
+    next = [url.value.trim(), token.value.trim()];
+    if (!/^https?:\/\//i.test(next[0])) next[0] = `http://${next[0]}`;
+  }
+  await invoke("cloud_server", { server: next });
+  if (next) {
+    try { await invoke("cloud_list"); }
+    catch (e) {
+      await invoke("cloud_server", { server: old });
+      await dialog("Cannot connect", errText(e), ["OK"]);
+      return false;
+    }
+  }
+  server = next;
+  cloudError = "";
+  renderSide(true); renderStatus(); persistNow();
+  return !!server;
+}
+
 // ---------- session (Notepad++-style: unsaved edits survive restarts) ----------
 let persistTimer = 0;
 function persistSoon() {
@@ -426,9 +547,12 @@ async function persistNow() {
     recent,
     side: !$("side").hidden,
     page: pageWidth,
+    // shortcut: the token is stored in plain text, like the notes themselves; use the OS keychain if this PC is shared.
+    cloud: server,
     tabs: tabs.map(t => ({
       path: t.path, untitled: t.untitled, mtime: t.mtime, eol: t.eol, bom: t.bom, enc: t.enc,
-      ...(t.dirty ? { text: docText(t) } : {}),
+      ...(t.dirty || isCloud(t) ? { text: docText(t) } : {}), // cloud notes always: they must open offline too
+      ...(isCloud(t) ? { dirty: t.dirty, ro: t.readOnly } : {}),
     })),
   };
   // shortcut: whole session rewritten as one JSON file; switch to per-tab backup files if huge docs get slow.
@@ -440,12 +564,21 @@ async function restore(s: Session) {
   nextUntitled = s.nextUntitled || 1;
   recent = s.recent ?? [];
   renderRecent();
+  server = s.cloud ?? null;
+  await invoke("cloud_server", { server });
   $("side").hidden = !s.side;
   if (s.page) setPageWidth(s.page);
   for (const st of s.tabs) {
     if (!st.path) {
       const t = newTab(null, null, st.text);
       t.untitled = st.untitled;
+      tabs.push(t);
+      continue;
+    }
+    if (isCloudPath(st.path)) {
+      // From the local copy, without waiting for the server; syncCloud() then brings it up to date.
+      const t = newTab(st.path, { text: st.text ?? "", mtime: st.mtime, lossy: !!st.ro, encoding: st.enc ?? "UTF-8" });
+      Object.assign(t, { eol: st.eol, bom: st.bom, forceDirty: !!st.dirty, dirty: !!st.dirty });
       tabs.push(t);
       continue;
     }
@@ -470,18 +603,20 @@ function renderTabs() {
   const bar = $("tabs");
   const add = Object.assign(document.createElement("button"), { className: "add", textContent: "+", title: "New (Ctrl+N)" });
   add.onclick = () => addTab(newTab(null, null));
+  const addCloud = Object.assign(document.createElement("button"), { className: "add", textContent: "+☁", title: "New cloud note, shared with your other devices (Ctrl+Shift+N)" });
+  addCloud.onclick = newCloudNote;
   bar.replaceChildren(...tabs.map(t => {
     const el = document.createElement("div");
     el.className = `tab${t === active ? " active" : paneOf(t) ? " shown" : ""}${t.dirty ? " dirty" : ""}${t.conflict ? " conflict" : ""}`;
     el.title = t.path ?? "Not saved yet";
     el.setAttribute("role", "tab");
     el.innerHTML = `<span class="dot"></span><span class="name"></span><button class="x" title="Close (Ctrl+W)">×</button>`;
-    el.querySelector(".name")!.textContent = title(t);
+    el.querySelector(".name")!.textContent = `${isCloud(t) ? "☁ " : ""}${title(t)}`;
     el.onmousedown = e => { if (e.button === 1) { e.preventDefault(); closeTab(t); } };
     el.onpointerdown = e => { if (e.button === 0 && !(e.target as HTMLElement).classList.contains("x")) dragTab(t, e); };
     el.onclick = e => { if ((e.target as HTMLElement).classList.contains("x")) closeTab(t); else if (t !== active) activate(t); };
     return el;
-  }), add);
+  }), add, addCloud);
   bar.querySelector(".active")?.scrollIntoView({ block: "nearest", inline: "nearest" });
   panes.forEach(p => p.el.classList.toggle("dirty", p.tab.dirty));
   const winTitle = `${active.dirty ? "● " : ""}${title(active)} — ${APP}`;
@@ -529,6 +664,9 @@ function renderStatus() {
   const st = $("st-state");
   st.textContent = t.readOnly ? "READ-ONLY" : t.dirty ? "● UNSAVED" : "SAVED";
   st.className = `chip ${t.readOnly ? "ro" : t.dirty ? "unsaved" : "saved"}`;
+  const offline = isCloud(t) && (server ? cloudError : "No cloud server configured");
+  if (offline) st.textContent += " · OFFLINE";
+  st.title = offline || "";
   $("st-path").textContent = t.path ?? "New document — never saved";
   const head = t.state.selection.main.head;
   const line = t.state.doc.lineAt(head);
@@ -543,12 +681,12 @@ function renderBanner() {
   if (!t.conflict) { b.hidden = true; return; }
   b.hidden = false;
   const actions: [string, Parameters<typeof resolveConflict>[1]][] = t.conflict === "changed"
-    ? [["Reload from disk", "reload"], ["Ignore (keep mine, overwrite on save)", "ignore"]]
+    ? [[isCloud(t) ? "Load the other version" : "Reload from disk", "reload"], ["Ignore (keep mine, overwrite on save)", "ignore"]]
     : [["Keep in editor", "keep"], ["Close tab", "close"]];
   b.innerHTML = `<span class="msg"></span>`;
   b.querySelector(".msg")!.textContent = t.conflict === "changed"
-    ? `⚠ ${title(t)} was modified outside ${APP}.`
-    : `⚠ ${title(t)} was deleted or moved on disk.`;
+    ? `⚠ ${title(t)} was modified ${isCloud(t) ? "on another device" : `outside ${APP}`}.`
+    : `⚠ ${title(t)} was deleted ${isCloud(t) ? "from the cloud server" : "or moved on disk"}.`;
   for (const [label, act] of actions) {
     const btn = Object.assign(document.createElement("button"), { textContent: label });
     btn.onclick = () => resolveConflict(t, act);
@@ -574,7 +712,7 @@ async function changeEncoding(t: Tab) {
 }
 
 // ---------- sidebar: folder tree + outline ----------
-const expanded = new Set<string>();
+const expanded = new Set<string>([CLOUD]);
 let treeRoot: string | null | undefined;
 
 function renderSide(force = false) {
@@ -584,9 +722,11 @@ function renderSide(force = false) {
   if (root === treeRoot && !force) { markActiveFile(); return; }
   treeRoot = root;
   const box = $("tree");
-  if (!root) { box.textContent = "Save the document to browse its folder."; return; }
+  const cloud = server ? [dirEl(CLOUD, "☁ Cloud notes")] : [];
+  if (root === CLOUD) { box.replaceChildren(...cloud); return; }
+  if (!root) { box.replaceChildren("Save the document to browse its folder.", ...cloud); return; }
   expanded.add(root);
-  box.replaceChildren(dirEl(root, baseName(root)));
+  box.replaceChildren(dirEl(root, baseName(root)), ...cloud);
 }
 
 function dirEl(path: string, name: string) {
@@ -614,6 +754,11 @@ function fileEl(path: string, name: string) {
   const el = Object.assign(document.createElement("div"), { className: "node file", textContent: name, title: path });
   el.dataset.path = path;
   el.onclick = () => openFiles([path]);
+  if (isCloudPath(path)) {
+    const x = Object.assign(document.createElement("button"), { className: "x", textContent: "×", title: "Delete from the server" });
+    x.onclick = e => { e.stopPropagation(); deleteCloudNote(path); };
+    el.append(x);
+  }
   return el;
 }
 
@@ -676,7 +821,7 @@ async function exportDoc(t: Tab, how: string) {
   try {
     if (how === "html") {
       const path = await save({
-        defaultPath: `${(t.path ?? title(t)).replace(MD_EXT, "")}.html`,
+        defaultPath: `${diskName(t).replace(MD_EXT, "")}.html`,
         filters: [{ name: "HTML", extensions: ["html"] }],
       });
       if (path) await invoke("write_file", { path, text: await toHtml(docText(t), title(t)) });
@@ -703,7 +848,10 @@ function dialog(head: string, body: string, buttons: string[], html = false): Pr
     const bodyEl = box.querySelector(".body")!;
     if (html) bodyEl.innerHTML = body; else bodyEl.textContent = body;
     const done = (v: string | null) => { modal.hidden = true; document.removeEventListener("keydown", onKey, true); resolve(v); view.focus(); };
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); done(null); } };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); done(null); }
+      else if (e.key === "Enter" && e.target instanceof HTMLInputElement) { e.preventDefault(); done(buttons[0]); }
+    };
     document.addEventListener("keydown", onKey, true);
     buttons.forEach((label, i) => {
       const b = Object.assign(document.createElement("button"), { textContent: label, className: i === 0 ? "primary" : "" });
@@ -711,7 +859,7 @@ function dialog(head: string, body: string, buttons: string[], html = false): Pr
       box.querySelector(".actions")!.append(b);
     });
     modal.hidden = false;
-    (box.querySelector("button.primary") as HTMLButtonElement | null)?.focus();
+    box.querySelector<HTMLElement>("input, button.primary")?.focus();
   });
 }
 
@@ -727,6 +875,7 @@ async function about() {
     <h3>Shortcuts</h3>
     <table class="kv">
       <tr><td>Ctrl+N / Ctrl+O</td><td>New / Open</td></tr>
+      <tr><td>Ctrl+Shift+N</td><td>New cloud note</td></tr>
       <tr><td>Ctrl+S / Ctrl+Shift+S</td><td>Save / Save as</td></tr>
       <tr><td>Ctrl+W</td><td>Close tab</td></tr>
       <tr><td>Ctrl+B</td><td>Folder &amp; outline sidebar</td></tr>
@@ -755,7 +904,7 @@ document.addEventListener("keydown", e => {
   };
   if (k === "s") run(() => saveTab(active, e.shiftKey));
   else if (k === "o") run(openDialog);
-  else if (k === "n") run(() => addTab(newTab(null, null)));
+  else if (k === "n") run(e.shiftKey ? newCloudNote : () => addTab(newTab(null, null)));
   else if (k === "w") run(() => closeTab(active));
   else if (k === "b") run(toggleSide);
   else if (k === "tab") run(() => activate(tabs[(tabs.indexOf(active) + (e.shiftKey ? tabs.length - 1 : 1)) % tabs.length]));
@@ -782,6 +931,7 @@ $("settings").onclick = e => {
   view.focus();
   if (b.dataset.export) exportDoc(active, b.dataset.export);
   else if (b.dataset.setTheme) { setTheme(b.dataset.setTheme); persistNow(); }
+  else if (b.id === "btn-cloud") cloudSettings();
   else about();
 };
 
@@ -804,9 +954,17 @@ async function start() {
   await listen<string[]>("open-files", e => openFiles(e.payload));
   await getCurrentWebview().onDragDropEvent(e => { if (e.payload.type === "drop") openFiles(e.payload.paths); });
   // Window close never asks: unsaved work is kept in the session, like Notepad++.
-  await getCurrentWindow().onCloseRequested(async () => { await persistNow(); });
-  window.addEventListener("focus", () => { checkDisk(); renderSide(true); });
+  await getCurrentWindow().onCloseRequested(async () => {
+    await persistNow();
+    if (!tabs.some(t => isCloud(t) && t.dirty)) return;
+    // Last edits of cloud notes, so the next device has them; an unreachable server must not hold the window.
+    await Promise.race([syncCloud(), new Promise(r => setTimeout(r, 3000))]);
+    await persistNow();
+  });
+  window.addEventListener("focus", () => { checkDisk(); syncCloud(); renderSide(true); });
   setInterval(checkDisk, 2000);
+  setInterval(syncCloud, 3000);
+  syncCloud();
 }
 
 start();
